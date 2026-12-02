@@ -1,0 +1,386 @@
+"""
+อัปเดต data/dr-data.json สำหรับหน้าเว็บ DR in SET
+
+ขั้นตอน
+  1) SET  : เปิดหน้า DR Market Data ด้วย headless Chromium (Playwright) แล้วดึง
+             - รายชื่อ DR ทั้งหมด (universe)
+             - ข้อมูลซื้อขายย้อนหลังของแต่ละ DR -> ราคาล่าสุด, 1M Volume, 1M Value
+  2) Yahoo: ราคาล่าสุด + เงินปันผล TTM ของ underlying (yfinance)
+  3) รวมข้อมูล, จัดอันดับในกลุ่มตาม 1M Value, ตรวจความสมเหตุสมผล แล้วเขียนไฟล์
+
+กฎความปลอดภัย: ถ้าข้อมูลส่วนไหนดึงไม่ได้ จะใช้ค่าจากไฟล์เดิมแทน (ไม่เขียนทับด้วยค่าว่าง)
+และถ้าจำนวน DR ลดลงผิดปกติ (> 20%) จะไม่เขียนไฟล์เลย
+ทุกครั้งจะเขียน debug/ ไว้ตรวจสอบ (GitHub Actions อัปโหลดเป็น artifact)
+"""
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import json
+import math
+import re
+import statistics
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DATA = ROOT / "data" / "dr-data.json"
+MAP = ROOT / "data" / "underlying_map.csv"
+DEBUG = ROOT / "debug"
+BKK = dt.timezone(dt.timedelta(hours=7))
+
+SET_BASE = "https://www.set.or.th"
+SET_PAGE = SET_BASE + "/en/market/product/dr/marketdata"
+# endpoint ที่หน้าเว็บ SET ใช้เอง (ลองตามลำดับ ตัวแรกที่ได้ข้อมูลจะถูกใช้)
+UNIVERSE_ENDPOINTS = [
+    "/api/set/dr/search?lang=en",
+    "/api/set/dr/search?securityType=DR&lang=en",
+]
+HIST_ENDPOINTS = [
+    "/api/set/stock/{sym}/historical-trading?lang=en",
+    "/api/set/stock/{sym}/chart-quotation?period=1M&accumulated=false",
+]
+
+# index ของคอลัมน์ใน rows (ต้องตรงกับ index.html)
+COLS = ["sym", "issuer", "ratio", "uname", "uticker", "yticker", "exch", "country",
+        "price", "ccy", "dy", "vol", "val", "days", "rank", "sel", "atype", "drpx"]
+I = {k: i for i, k in enumerate(COLS)}
+
+log_lines: list[str] = []
+
+
+def log(msg: str) -> None:
+    line = f"[{dt.datetime.now(BKK):%H:%M:%S}] {msg}"
+    print(line, flush=True)
+    log_lines.append(line)
+
+
+# ---------------------------------------------------------------- helpers
+def gkey(d: dict, *names):
+    """อ่านค่าจาก dict แบบไม่สนตัวพิมพ์เล็ก/ใหญ่ คืนค่าแรกที่ไม่ว่าง"""
+    low = {str(k).lower(): v for k, v in d.items()}
+    for n in names:
+        v = low.get(n.lower())
+        if v not in (None, "", "-"):
+            return v
+    return None
+
+
+def num(v):
+    if v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return None if (isinstance(v, float) and math.isnan(v)) else float(v)
+    try:
+        return float(str(v).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def iter_lists(obj):
+    """หา list ของ dict ทุกชั้นใน JSON"""
+    if isinstance(obj, list):
+        if obj and all(isinstance(x, dict) for x in obj):
+            yield obj
+        for x in obj:
+            yield from iter_lists(x)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from iter_lists(v)
+
+
+def best_list(obj, must_have: tuple[str, ...]):
+    best = []
+    for lst in iter_lists(obj):
+        hits = sum(1 for d in lst if gkey(d, *must_have) is not None)
+        if hits > len(best) * 0.5 and hits >= len(best):
+            best = lst
+    return best
+
+
+# ---------------------------------------------------------------- SET
+def fetch_set(symbols_hint: list[str]):
+    """คืน (universe_records, hist_by_symbol, notes)"""
+    from playwright.sync_api import sync_playwright
+
+    DEBUG.mkdir(exist_ok=True)
+    captured = []
+    universe, hist, notes = [], {}, []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        ctx = browser.new_context(
+            locale="en-US",
+            user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                        "(KHTML, like Gecko) Chrome/131.0 Safari/537.36"),
+        )
+        page = ctx.new_page()
+
+        def on_resp(r):
+            if "/api/" in r.url and "json" in (r.headers.get("content-type") or ""):
+                try:
+                    captured.append({"url": r.url, "status": r.status, "body": r.json()})
+                except Exception:
+                    pass
+
+        page.on("response", on_resp)
+        page.goto(SET_PAGE, wait_until="networkidle", timeout=90_000)
+        page.wait_for_timeout(4000)
+        log(f"SET page loaded, captured {len(captured)} API responses")
+
+        def jget(path):
+            return page.evaluate(
+                """async (u) => { try { const r = await fetch(u, {credentials:'include'});
+                     const t = await r.text(); let j=null; try{ j=JSON.parse(t) }catch(e){}
+                     return {status:r.status, json:j, text: j?null:t.slice(0,300)} }
+                   catch(e){ return {status:0, error:String(e)} } }""", path)
+
+        # 1) universe: จาก response ที่หน้าเว็บโหลดเอง หรือเรียก endpoint ตรง
+        for c in captured:
+            lst = best_list(c["body"], ("symbol",))
+            if len(lst) > len(universe):
+                universe = lst
+                notes.append(f"universe from page response {c['url']} ({len(lst)})")
+        for ep in UNIVERSE_ENDPOINTS:
+            if len(universe) >= 100:
+                break
+            r = jget(ep)
+            log(f"universe {ep} -> HTTP {r.get('status')}")
+            if r.get("json") is not None:
+                (DEBUG / "universe_raw.json").write_text(json.dumps(r["json"], ensure_ascii=False)[:2_000_000])
+                lst = best_list(r["json"], ("symbol",))
+                if len(lst) > len(universe):
+                    universe = lst
+                    notes.append(f"universe from {ep} ({len(lst)})")
+        log(f"universe size: {len(universe)}")
+        if universe:
+            (DEBUG / "universe_sample.json").write_text(json.dumps(universe[:3], ensure_ascii=False, indent=1))
+
+        # 2) ข้อมูลย้อนหลังรายตัว
+        syms = sorted({str(gkey(u, "symbol")).strip().upper() for u in universe if gkey(u, "symbol")} or set(symbols_hint))
+        ep_ok = None
+        for ep in HIST_ENDPOINTS:  # หา endpoint ที่ใช้ได้ด้วยตัวอย่าง 1 ตัว
+            r = jget(ep.format(sym=syms[0]))
+            log(f"hist test {ep.format(sym=syms[0])} -> HTTP {r.get('status')}")
+            if r.get("json") is not None and parse_hist(r["json"]):
+                (DEBUG / "hist_sample.json").write_text(json.dumps(r["json"], ensure_ascii=False)[:200_000])
+                ep_ok = ep
+                break
+        if ep_ok:
+            batch = 6
+            for i in range(0, len(syms), batch):
+                chunk = syms[i:i + batch]
+                res = page.evaluate(
+                    """async (urls) => Promise.all(urls.map(async u => { try { const r = await fetch(u,{credentials:'include'});
+                         return r.ok ? await r.json() : null } catch(e){ return null } }))""",
+                    [ep_ok.format(sym=s) for s in chunk])
+                for s, j in zip(chunk, res):
+                    if j is not None:
+                        h = parse_hist(j)
+                        if h:
+                            hist[s] = h
+                time.sleep(0.4)
+            log(f"historical data: {len(hist)}/{len(syms)} symbols via {ep_ok}")
+        else:
+            notes.append("no working historical endpoint")
+        (DEBUG / "api_captured_urls.txt").write_text("\n".join(f"{c['status']} {c['url']}" for c in captured))
+        browser.close()
+    return universe, hist, notes
+
+
+def parse_hist(j):
+    """คืน list[(date, close, volume, value)] เรียงจากเก่าไปใหม่"""
+    lst = best_list(j, ("date", "datetime", "tradingDate"))
+    out = []
+    for d in lst:
+        date = gkey(d, "date", "datetime", "tradingDate")
+        if not date:
+            continue
+        out.append((str(date)[:10], num(gkey(d, "close", "last", "price")),
+                    num(gkey(d, "totalVolume", "volume")), num(gkey(d, "totalValue", "value"))))
+    out = [o for o in out if re.match(r"\d{4}-\d{2}-\d{2}", o[0])]
+    out.sort()
+    return out
+
+
+def summarize_hist(h):
+    last = h[-1]
+    end = dt.date.fromisoformat(last[0])
+    start = end - dt.timedelta(days=30)
+    win = [x for x in h if dt.date.fromisoformat(x[0]) > start]
+    vol = sum(x[2] or 0 for x in win)
+    val = sum(x[3] or 0 for x in win)
+    days = sum(1 for x in win if (x[2] or 0) > 0)
+    close = next((x[1] for x in reversed(h) if x[1]), None)
+    return {"date": last[0], "close": close, "vol": vol, "val": val, "days": days}
+
+
+# ---------------------------------------------------------------- Yahoo
+def fetch_yahoo(tickers: list[str]):
+    import pandas as pd
+    import yfinance as yf
+
+    out = {}
+    tickers = sorted({t for t in tickers if t})
+    for i in range(0, len(tickers), 80):
+        chunk = tickers[i:i + 80]
+        try:
+            df = yf.download(chunk, period="1y", interval="1d", actions=True, group_by="ticker",
+                             auto_adjust=False, progress=False, threads=True)
+        except Exception as e:  # noqa: BLE001
+            log(f"yahoo batch error: {e}")
+            continue
+        for t in chunk:
+            try:
+                sub = df[t] if isinstance(df.columns, pd.MultiIndex) else df
+                close = sub["Close"].dropna()
+                if close.empty:
+                    continue
+                price = float(close.iloc[-1])
+                divs = sub.get("Dividends")
+                ttm = 0.0
+                if divs is not None:
+                    cutoff = close.index[-1] - pd.Timedelta(days=365)
+                    ttm = float(divs[(divs.index > cutoff)].fillna(0).sum())
+                out[t] = {"price": price, "dy": (ttm / price) if price else None,
+                          "date": str(close.index[-1])[:10]}
+            except Exception:  # noqa: BLE001
+                pass
+        time.sleep(1)
+    log(f"yahoo: {len(out)}/{len(tickers)} tickers")
+    return out
+
+
+# ---------------------------------------------------------------- main
+def load_map():
+    with open(MAP, encoding="utf-8") as f:
+        return {r["dr_symbol"].strip().upper(): r for r in csv.DictReader(f)}
+
+
+def main():
+    DEBUG.mkdir(exist_ok=True)
+    prev = json.loads(DATA.read_text(encoding="utf-8"))
+    prev_rows = {r[0]: r for r in prev["rows"]}
+    mp = load_map()
+    flags = []
+
+    # ---- SET
+    universe, hist, notes = [], {}, []
+    try:
+        universe, hist, notes = fetch_set(sorted(prev_rows))
+    except Exception as e:  # noqa: BLE001
+        log(f"SET fetch failed: {e!r}")
+        notes.append(f"SET fetch failed: {e!r}")
+
+    uni = {}
+    for u in universe:
+        s = gkey(u, "symbol")
+        if s:
+            uni[str(s).strip().upper()] = u
+    if len(uni) < 100:
+        log("universe too small/unavailable -> use previous DR list")
+        flags.append("SET universe unavailable: used previous DR list")
+        symbols = sorted(prev_rows)
+    else:
+        symbols = sorted(uni)
+
+    # หน่วยของ value: เทียบกับไฟล์เดิม ถ้า API ส่งมาเป็นพันบาทจะคูณ 1000
+    summ = {s: summarize_hist(h) for s, h in hist.items() if h}
+    ratios = [summ[s]["val"] / prev_rows[s][I["val"]] for s in summ
+              if s in prev_rows and prev_rows[s][I["val"]] and summ[s]["val"]]
+    mult = 1
+    if ratios:
+        med = statistics.median(ratios)
+        log(f"value ratio new/prev median = {med:.4f} (n={len(ratios)})")
+        if 0.0002 < med < 0.005:
+            mult = 1000
+            log("value looks like '000 THB -> multiply by 1000")
+
+    # ---- rows
+    rows, new_syms = [], []
+    for s in symbols:
+        base = list(prev_rows.get(s) or [None] * len(COLS))
+        base += [None] * (len(COLS) - len(base))
+        base[I["sym"]] = s
+        m = mp.get(s)
+        if m:
+            base[I["issuer"]] = m["issuer"]; base[I["ratio"]] = m["conversion_ratio"]
+            base[I["uname"]] = m["underlying_name"]; base[I["uticker"]] = m["underlying_ticker"]
+            base[I["yticker"]] = m["yahoo_ticker"]; base[I["exch"]] = m["exchange"]
+            base[I["country"]] = m["country"]; base[I["atype"]] = m["asset_type"]; base[I["ccy"]] = m["currency"]
+        elif s not in prev_rows:
+            u = uni.get(s, {})
+            new_syms.append(s)
+            base[I["issuer"]] = gkey(u, "issuerName", "issuer", "issuerNameEn")
+            base[I["uname"]] = gkey(u, "underlyingName", "underlying", "underlyingNameEn") or "(NEW – ต้องเพิ่มใน underlying_map.csv)"
+            base[I["uticker"]] = gkey(u, "underlyingSymbol", "underlyingTicker") or re.sub(r"\d+$", "", s)
+            base[I["exch"]] = gkey(u, "underlyingExchange", "exchange")
+            base[I["ratio"]] = gkey(u, "conversionRatio", "ratio")
+        h = summ.get(s)
+        if h:
+            base[I["drpx"]] = h["close"]
+            base[I["vol"]] = h["vol"]
+            base[I["val"]] = h["val"] * mult
+            base[I["days"]] = h["days"]
+        rows.append(base)
+    if new_syms:
+        flags.append(f"New DRs without mapping: {', '.join(new_syms)}")
+        log(f"NEW DRs (add to underlying_map.csv): {new_syms}")
+
+    # ---- Yahoo
+    try:
+        yq = fetch_yahoo([r[I["yticker"]] for r in rows])
+    except Exception as e:  # noqa: BLE001
+        log(f"Yahoo failed: {e!r}"); yq = {}
+        flags.append("Yahoo unavailable: kept previous underlying prices")
+    for r in rows:
+        q = yq.get(r[I["yticker"]])
+        if q:
+            r[I["price"]] = round(q["price"], 4)
+            r[I["dy"]] = round(q["dy"], 6) if q["dy"] is not None else None
+            if q["dy"] and q["dy"] > 0.15:
+                flags.append(f"{r[0]}: dividend yield {q['dy']:.1%} > 15% – check")
+
+    # ---- rank by 1M value inside each underlying group
+    groups = {}
+    for r in rows:
+        groups.setdefault((r[I["uticker"]], r[I["exch"]]), []).append(r)
+    for g in groups.values():
+        g.sort(key=lambda r: -(r[I["val"]] or 0))
+        for i, r in enumerate(g, 1):
+            r[I["rank"]] = i
+            r[I["sel"]] = "Y" if i == 1 else "N"
+
+    # ---- safety
+    if not summ and not yq:
+        log("ABORT: both SET and Yahoo returned nothing; file not written")
+        write_debug(notes, flags, {})
+        sys.exit(1)
+    if len(rows) < 0.8 * len(prev_rows):
+        log(f"ABORT: DR count dropped {len(prev_rows)} -> {len(rows)}; file not written")
+        write_debug(notes, flags, {})
+        sys.exit(1)
+
+    dates = sorted(h["date"] for h in summ.values())
+    as_of = dates[-1] if dates else prev.get("asOf")
+    out = {
+        "asOf": as_of,
+        "generatedAt": dt.datetime.now(BKK).strftime("%Y-%m-%d %H:%M (เวลาไทย)"),
+        "source": "set.or.th + Yahoo Finance",
+        "stats": {"dr": len(rows), "underlying": len(groups), "setHist": len(summ), "yahoo": len(yq)},
+        "flags": flags,
+        "rows": rows,
+    }
+    DATA.write_text(json.dumps(out, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    log(f"wrote {DATA.name}: {len(rows)} DR, {len(groups)} underlying, asOf {as_of}")
+    write_debug(notes, flags, out["stats"])
+
+
+def write_debug(notes, flags, stats):
+    DEBUG.mkdir(exist_ok=True)
+    (DEBUG / "summary.json").write_text(json.dumps({"notes": notes, "flags": flags, "stats": stats}, ensure_ascii=False, indent=1))
+    (DEBUG / "log.txt").write_text("\n".join(log_lines), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()
