@@ -226,26 +226,33 @@ def fetch_set(symbols_hint: list[str]):
             log(f"historical data: {len(hist)}/{len(syms)} symbols via {ep_ok}")
         else:
             notes.append("no working historical endpoint")
-        # 3) ข้อมูล underlying ของ DR ใหม่ที่ยังไม่มีใน map
-        newsyms = [x for x in syms if x not in known]
+        # 3) ข้อมูลรายตัวจาก SET (ratio ล่าสุด + ข้อมูล underlying) — ดึงทุก DR
         info = {}
-        if newsyms:
+        if syms:
+            test = next((x for x in syms if x not in known), syms[0])
             ep_info = None
             for ep in INFO_ENDPOINTS:
-                r = jget(ep.format(sym=newsyms[0]))
+                r = jget(ep.format(sym=test))
                 j = r.get("json")
-                log(f"info test {ep.format(sym=newsyms[0])} -> HTTP {r.get('status')} "
-                    f"{json.dumps(j, ensure_ascii=False)[:600] if j is not None else ''}")
+                log(f"info test {ep.format(sym=test)} -> HTTP {r.get('status')}")
                 if isinstance(j, dict) and j:
                     ep_info = ep
+                    (DEBUG / "info_sample.json").write_text(json.dumps(j, ensure_ascii=False, indent=1))
+                    rk = [k for k in flat(j) if re.search(r"ratio|underlying", k, re.I)]
+                    log(f"info keys (ratio/underlying): {rk}")
                     break
             if ep_info:
-                for x in newsyms:
-                    r = jget(ep_info.format(sym=x))
-                    if isinstance(r.get("json"), dict):
-                        info[x] = r["json"]
-                    time.sleep(0.2)
-                log(f"info fetched for {len(info)}/{len(newsyms)} new DRs via {ep_info}")
+                for i in range(0, len(syms), 6):
+                    chunk = syms[i:i + 6]
+                    res = page.evaluate(
+                        """async (urls) => Promise.all(urls.map(async u => { try { const r = await fetch(u,{credentials:'include'});
+                             return r.ok ? await r.json() : null } catch(e){ return null } }))""",
+                        [ep_info.format(sym=x) for x in chunk])
+                    for x, j in zip(chunk, res):
+                        if isinstance(j, dict):
+                            info[x] = j
+                    time.sleep(0.3)
+                log(f"info fetched for {len(info)}/{len(syms)} DRs via {ep_info}")
         (DEBUG / "api_captured_urls.txt").write_text("\n".join(f"{c['status']} {c['url']}" for c in captured))
         browser.close()
     return universe, hist, notes, info
@@ -409,6 +416,20 @@ def cleanup_repo_root():
         log(f"cleanup skipped: {e!r}")
 
 
+def ratio_num(v):
+    """'1,000 : 1' -> 1000.0"""
+    m = re.match(r"\s*([\d,\.]+)\s*:\s*([\d,\.]+)", str(v or ""))
+    if not m:
+        return None
+    a, b = float(m.group(1).replace(",", "")), float(m.group(2).replace(",", ""))
+    return a / b if b else None
+
+
+def norm_ratio(v):
+    n = ratio_num(v)
+    return round(n, 6) if n else str(v or "").strip()
+
+
 def flat(d, out=None):
     """แบน dict ซ้อนชั้นให้เหลือชั้นเดียว (key ชั้นในสุดชนะ)"""
     out = {} if out is None else out
@@ -479,7 +500,7 @@ def main():
             flags.append(f"{len(bk)} DR ใช้ข้อมูลสำรองจาก Yahoo (.BK): 1M Value เป็นค่าประมาณ ราคาปิด x volume")
 
     # ---- rows
-    rows, new_syms = [], []
+    rows, new_syms, ratio_changes = [], [], []
     for s in symbols:
         base = list(prev_rows.get(s) or [None] * len(COLS))
         base += [None] * (len(COLS) - len(base))
@@ -513,6 +534,12 @@ def main():
             base[I["country"]] = base[I["country"]] or ctry
             base[I["ccy"]] = base[I["ccy"]] or ccy
             base[I["atype"]] = base[I["atype"]] or at
+        fi = flat(info.get(s, {}))
+        set_ratio = gkey(fi, "conversionRatio", "ratio", "drRatio")
+        if set_ratio and norm_ratio(set_ratio) != norm_ratio(base[I["ratio"]]):
+            if m:
+                ratio_changes.append(f"{s}: {base[I['ratio']]} -> {set_ratio}")
+            base[I["ratio"]] = set_ratio
         h = summ.get(s)
         if h:
             base[I["drpx"]] = h["close"]
@@ -524,6 +551,8 @@ def main():
             base[I["drpx"]] = h["close"]; base[I["vol"]] = h["vol"]
             base[I["val"]] = round(h["val"], 2); base[I["days"]] = h["days"]
         rows.append(base)
+    if ratio_changes:
+        log(f"ratio updated from SET ({len(ratio_changes)}): {ratio_changes}")
     if new_syms:
         log(f"DRs not in underlying_map.csv (auto-mapped from SET info): {len(new_syms)}")
         unk = [r[0] for r in rows if r[0] in new_syms and (not r[I["yticker"]] or str(r[I["uname"]]).startswith("(NEW"))]
@@ -546,6 +575,26 @@ def main():
             r[I["dy"]] = round(q["dy"], 6) if q["dy"] is not None else None
             if q["dy"] and q["dy"] > 0.15 and r[I["atype"]] != "ETF":
                 flags.append(f"{r[0]}: dividend yield {q['dy']:.1%} > 15% – check")
+
+    # ---- ตรวจความสมเหตุสมผล: ราคา DR x ratio / ราคา underlying ควรใกล้อัตราแลกเปลี่ยนเดียวกันทั้งสกุลเงิน
+    implied = {}
+    for r in rows:
+        n = ratio_num(r[I["ratio"]])
+        if n and r[I["price"]] and r[I["drpx"]]:
+            implied[r[0]] = (r[I["ccy"]], r[I["drpx"]] * n / r[I["price"]])
+    by_ccy = {}
+    for c, v in implied.values():
+        by_ccy.setdefault(c, []).append(v)
+    med = {c: statistics.median(v) for c, v in by_ccy.items() if len(v) >= 3}
+    log(f"implied FX (THB per unit): { {c: round(v, 4) for c, v in med.items()} }")
+    odd = []
+    for r in rows:
+        c, v = implied.get(r[0], (None, None))
+        if c in med and abs(v / med[c] - 1) > 0.25:
+            odd.append(f"{r[0]} ({r[I['yticker']]} x{v / med[c]:.2f})")
+    if odd:
+        log(f"price/ratio mismatch >25% ({len(odd)}): {odd}")
+        flags.append(f"ราคา DR x ratio ไม่สอดคล้องกับราคา underlying (>25%) — ratio หรือ ticker อาจผิด: {', '.join(odd)}")
 
     # ---- rank by 1M value inside each underlying group
     groups = {}
