@@ -33,7 +33,7 @@ thead tr.c th:hover .rz::after,.rz.on::after{opacity:1}
 .rz.on::after{border-left:2px solid var(--acc);top:0;height:100%}
 body.resizing,body.resizing *{cursor:col-resize!important;user-select:none!important}
 td.cut{overflow:hidden;text-overflow:ellipsis}
-.pbad{color:#b91c1c;font-weight:700}.pok{color:#15803d}.pmid{color:#374151}
+.pbad{color:#b91c1c;font-weight:700}.pgood{color:#15803d;font-weight:700}.pok{color:#111827}.pmid{color:#9ca3af}
 .alerts{margin:0 18px 8px;padding:8px 12px;border:1px solid #fecaca;background:#fef2f2;border-radius:8px;font-size:12px;display:none}
 .alerts b.t{color:#991b1b}
 .alerts .al{display:inline-block;margin:4px 6px 0 0;padding:3px 8px;background:#fff;border:1px solid #fca5a5;border-radius:12px;cursor:pointer}
@@ -155,7 +155,8 @@ function startResize(e,k,th){
 }
 
 const premFmt=v=>{if(v==null)return '';const p=v*100,t=(p>0?'+':'')+p.toFixed(1)+'%';
-  if(Math.abs(p)>25)return `<span class="pbad">❌ ${t}</span>`; if(Math.abs(p)<=5)return `<span class="pok">${t}</span>`; return `<span class="pmid">${t}</span>`;};
+  if(p>25)return `<span class="pbad">❌ ${t}</span>`; if(p<-25)return `<span class="pgood">✅ ${t}</span>`;
+  if(Math.abs(p)<=5)return `<span class="pok">${t}</span>`; return `<span class="pmid">${t}</span>`;};
 const fmtInt=v=>v==null?'':Math.round(v).toLocaleString('en-US');
 const fmtPx=v=>v==null?'':v.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:v<10?4:2});
 const shortIss=v=>esc(String(v??'').replace(/\s*(PUBLIC COMPANY LIMITED|COMPANY LIMITED|CO\., LTD\.)$/i,'').replace(/\(THAILAND\)/i,'').trim());
@@ -185,7 +186,7 @@ function renderAlerts(al){
   const el=document.getElementById('alerts'); if(!al.length){el.style.display='none';return;}
   el.style.display='block';
   el.innerHTML=`<b class="t">⚠ DR ที่ราคาห่างจากมูลค่าจริงเกิน 25% (${al.length} ตัว)</b> — คลิกเพื่อดูในตาราง<br>`+
-    al.map(a=>`<span class="al" data-s="${esc(a.sym)}" title="ราคา DR ${a.drpx} บาท · มูลค่าจริง ${a.fair} บาท · 1M Value ${fmtInt(a.val)} บาท"><b>${esc(a.sym)}</b> · ${esc(String(a.uname||'').replace(/\s*\([^)]*\)\s*$/,''))} (${esc(a.uticker||'')}) · <span class="${a.prem>0?'pbad':'pmid'}">${a.prem>0?'แพงกว่า':'ถูกกว่า'} ${(Math.abs(a.prem)*100).toFixed(1)}%</span></span>`).join('')+
+    al.map(a=>`<span class="al" data-s="${esc(a.sym)}" title="ราคา DR ${a.drpx} บาท · มูลค่าจริง ${a.fair} บาท · 1M Value ${fmtInt(a.val)} บาท"><b>${esc(a.sym)}</b> · ${esc(String(a.uname||'').replace(/\s*\([^)]*\)\s*$/,''))} (${esc(a.uticker||'')}) · <span class="${a.prem>0?'pbad':'pgood'}">${a.prem>0?'แพงกว่า':'ถูกกว่า'} ${(Math.abs(a.prem)*100).toFixed(1)}%</span></span>`).join('')+
     `<div class="formula">มูลค่าจริงต่อ 1 DR = ราคาหุ้นแม่ × อัตราแลกเปลี่ยน ÷ ratio · ราคา DR เป็นราคาปิดของ SET ส่วนราคาหุ้นแม่เป็นราคาปิดล่าสุดของตลาดต่างประเทศ เวลาปิดไม่ตรงกันจึงต่างกันได้บ้าง</div>`;
   el.querySelectorAll('.al').forEach(x=>x.onclick=()=>{const q=document.getElementById('q');q.value=x.dataset.s;state.q=x.dataset.s;render();});
 }
