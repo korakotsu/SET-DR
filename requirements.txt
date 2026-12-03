@@ -1,3 +1,0 @@
-playwright==1.49.1
-yfinance>=0.2.50
-pandas>=2.2
