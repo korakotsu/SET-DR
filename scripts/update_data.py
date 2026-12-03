@@ -124,9 +124,15 @@ def fetch_set(symbols_hint: list[str]):
                     pass
 
         page.on("response", on_resp)
-        page.goto(SET_PAGE, wait_until="networkidle", timeout=90_000)
-        page.wait_for_timeout(4000)
-        log(f"SET page loaded, captured {len(captured)} API responses")
+        try:
+            resp = page.goto(SET_PAGE, wait_until="domcontentloaded", timeout=60_000)
+            log(f"SET page HTTP {resp.status if resp else '?'}")
+        except Exception as e:  # noqa: BLE001
+            log(f"SET page.goto warning: {e!r}"[:300])
+        page.wait_for_timeout(12_000)  # ให้ JS ของหน้า SET โหลดข้อมูลเอง
+        title = page.title()
+        log(f"SET page title: {title!r}, captured {len(captured)} API responses")
+        (DEBUG / "set_page.html").write_text(page.content()[:500_000], encoding="utf-8")
 
         def jget(path):
             return page.evaluate(
@@ -145,7 +151,7 @@ def fetch_set(symbols_hint: list[str]):
             if len(universe) >= 100:
                 break
             r = jget(ep)
-            log(f"universe {ep} -> HTTP {r.get('status')}")
+            log(f"universe {ep} -> HTTP {r.get('status')} {(r.get('text') or r.get('error') or '')[:120]!r}")
             if r.get("json") is not None:
                 (DEBUG / "universe_raw.json").write_text(json.dumps(r["json"], ensure_ascii=False)[:2_000_000])
                 lst = best_list(r["json"], ("symbol",))
@@ -161,7 +167,7 @@ def fetch_set(symbols_hint: list[str]):
         ep_ok = None
         for ep in HIST_ENDPOINTS:  # หา endpoint ที่ใช้ได้ด้วยตัวอย่าง 1 ตัว
             r = jget(ep.format(sym=syms[0]))
-            log(f"hist test {ep.format(sym=syms[0])} -> HTTP {r.get('status')}")
+            log(f"hist test {ep.format(sym=syms[0])} -> HTTP {r.get('status')} {(r.get('text') or r.get('error') or '')[:120]!r}")
             if r.get("json") is not None and parse_hist(r["json"]):
                 (DEBUG / "hist_sample.json").write_text(json.dumps(r["json"], ensure_ascii=False)[:200_000])
                 ep_ok = ep
@@ -216,6 +222,13 @@ def summarize_hist(h):
 
 
 # ---------------------------------------------------------------- Yahoo
+def ysym(t):
+    """แปลง ticker ให้เป็นรูปแบบ Yahoo: หุ้นสหรัฐคลาส A/B ใช้ขีด เช่น BRK.B -> BRK-B"""
+    if t and re.fullmatch(r"[A-Z]+\.[A-C]", t):
+        return t.replace(".", "-")
+    return t
+
+
 def fetch_yahoo(tickers: list[str]):
     import pandas as pd
     import yfinance as yf
@@ -248,6 +261,35 @@ def fetch_yahoo(tickers: list[str]):
                 pass
         time.sleep(1)
     log(f"yahoo: {len(out)}/{len(tickers)} tickers")
+    return out
+
+
+def fetch_yahoo_bk(symbols: list[str]):
+    """สำรอง: ข้อมูล DR จาก Yahoo (SYMBOL.BK) — value = ผลรวม ราคาปิด x volume รายวัน (ค่าประมาณ)"""
+    import pandas as pd
+    import yfinance as yf
+
+    out = {}
+    for i in range(0, len(symbols), 80):
+        chunk = [s + ".BK" for s in symbols[i:i + 80]]
+        try:
+            df = yf.download(chunk, period="2mo", interval="1d", group_by="ticker",
+                             auto_adjust=False, progress=False, threads=True)
+        except Exception as e:  # noqa: BLE001
+            log(f"yahoo .BK batch error: {e}")
+            continue
+        for t in chunk:
+            try:
+                sub = (df[t] if isinstance(df.columns, pd.MultiIndex) else df)[["Close", "Volume"]].dropna()
+                if sub.empty:
+                    continue
+                h = [(str(ix)[:10], float(r.Close), float(r.Volume), float(r.Close) * float(r.Volume))
+                     for ix, r in sub.iterrows()]
+                out[t[:-3]] = summarize_hist(h)
+            except Exception:  # noqa: BLE001
+                pass
+        time.sleep(1)
+    log(f"yahoo .BK fallback: {len(out)}/{len(symbols)} DRs")
     return out
 
 
@@ -296,6 +338,17 @@ def main():
             mult = 1000
             log("value looks like '000 THB -> multiply by 1000")
 
+    # ---- สำรองจาก Yahoo .BK สำหรับ DR ที่ SET ไม่มีข้อมูล
+    missing = [x for x in symbols if x not in summ]
+    bk = {}
+    if missing:
+        try:
+            bk = fetch_yahoo_bk(missing)
+        except Exception as e:  # noqa: BLE001
+            log(f"yahoo .BK failed: {e!r}")
+        if bk:
+            flags.append(f"{len(bk)} DR ใช้ข้อมูลสำรองจาก Yahoo (.BK): 1M Value เป็นค่าประมาณ ราคาปิด x volume")
+
     # ---- rows
     rows, new_syms = [], []
     for s in symbols:
@@ -322,6 +375,10 @@ def main():
             base[I["vol"]] = h["vol"]
             base[I["val"]] = h["val"] * mult
             base[I["days"]] = h["days"]
+        elif s in bk:
+            h = bk[s]
+            base[I["drpx"]] = h["close"]; base[I["vol"]] = h["vol"]
+            base[I["val"]] = round(h["val"], 2); base[I["days"]] = h["days"]
         rows.append(base)
     if new_syms:
         flags.append(f"New DRs without mapping: {', '.join(new_syms)}")
@@ -329,12 +386,12 @@ def main():
 
     # ---- Yahoo
     try:
-        yq = fetch_yahoo([r[I["yticker"]] for r in rows])
+        yq = fetch_yahoo([ysym(r[I["yticker"]]) for r in rows])
     except Exception as e:  # noqa: BLE001
         log(f"Yahoo failed: {e!r}"); yq = {}
         flags.append("Yahoo unavailable: kept previous underlying prices")
     for r in rows:
-        q = yq.get(r[I["yticker"]])
+        q = yq.get(ysym(r[I["yticker"]]))
         if q:
             r[I["price"]] = round(q["price"], 4)
             r[I["dy"]] = round(q["dy"], 6) if q["dy"] is not None else None
@@ -352,7 +409,7 @@ def main():
             r[I["sel"]] = "Y" if i == 1 else "N"
 
     # ---- safety
-    if not summ and not yq:
+    if not summ and not yq and not bk:
         log("ABORT: both SET and Yahoo returned nothing; file not written")
         write_debug(notes, flags, {})
         sys.exit(1)
@@ -361,13 +418,13 @@ def main():
         write_debug(notes, flags, {})
         sys.exit(1)
 
-    dates = sorted(h["date"] for h in summ.values())
+    dates = sorted(h["date"] for h in list(summ.values()) + list(bk.values()))
     as_of = dates[-1] if dates else prev.get("asOf")
     out = {
         "asOf": as_of,
         "generatedAt": dt.datetime.now(BKK).strftime("%Y-%m-%d %H:%M (เวลาไทย)"),
         "source": "set.or.th + Yahoo Finance",
-        "stats": {"dr": len(rows), "underlying": len(groups), "setHist": len(summ), "yahoo": len(yq)},
+        "stats": {"dr": len(rows), "underlying": len(groups), "setHist": len(summ), "yahooBK": len(bk), "yahoo": len(yq)},
         "flags": flags,
         "rows": rows,
     }
