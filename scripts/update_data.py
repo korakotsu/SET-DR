@@ -44,7 +44,7 @@ HIST_ENDPOINTS = [
 
 # index ของคอลัมน์ใน rows (ต้องตรงกับ index.html)
 COLS = ["sym", "issuer", "ratio", "uname", "uticker", "yticker", "exch", "country",
-        "price", "ccy", "dy", "vol", "val", "days", "rank", "sel", "atype", "drpx"]
+        "price", "ccy", "dy", "vol", "val", "days", "rank", "sel", "atype", "drpx", "prem"]
 I = {k: i for i, k in enumerate(COLS)}
 
 log_lines: list[str] = []
@@ -328,6 +328,32 @@ def fetch_yahoo(tickers: list[str]):
     return out
 
 
+def fetch_fx(ccys):
+    """อัตราแลกเปลี่ยน (บาทต่อ 1 หน่วยสกุลเงิน) จาก Yahoo เช่น USDTHB=X"""
+    import pandas as pd
+    import yfinance as yf
+
+    out = {"THB": 1.0}
+    pairs = {c: f"{c}THB=X" for c in sorted({c for c in ccys if c and c != "THB"})}
+    if not pairs:
+        return out
+    try:
+        df = yf.download(list(pairs.values()), period="10d", interval="1d", group_by="ticker",
+                         auto_adjust=False, progress=False, threads=True)
+        for c, t in pairs.items():
+            try:
+                sub = df[t] if isinstance(df.columns, pd.MultiIndex) else df
+                close = sub["Close"].dropna()
+                if not close.empty:
+                    out[c] = float(close.iloc[-1])
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception as e:  # noqa: BLE001
+        log(f"FX error: {e!r}")
+    log(f"FX (THB per unit): { {k: round(v, 5) for k, v in out.items()} }")
+    return out
+
+
 def fetch_yahoo_bk(symbols: list[str]):
     """สำรอง: ข้อมูล DR จาก Yahoo (SYMBOL.BK) — value = ผลรวม ราคาปิด x volume รายวัน (ค่าประมาณ)"""
     import pandas as pd
@@ -580,25 +606,30 @@ def main():
             if q["dy"] and q["dy"] > 0.15 and r[I["atype"]] != "ETF":
                 flags.append(f"{r[0]}: dividend yield {q['dy']:.1%} > 15% – check")
 
-    # ---- ตรวจความสมเหตุสมผล: ราคา DR x ratio / ราคา underlying ควรใกล้อัตราแลกเปลี่ยนเดียวกันทั้งสกุลเงิน
-    implied = {}
+    # ---- Premium / Discount ของ DR เทียบกับมูลค่าจริง
+    #   มูลค่าจริงต่อ 1 DR (บาท) = ราคาหุ้นแม่ x อัตราแลกเปลี่ยน / ratio
+    #   Premium (%) = ราคา DR / มูลค่าจริง - 1   (+ = DR แพงกว่ามูลค่าจริง, - = ถูกกว่า)
+    try:
+        fx = fetch_fx(r[I["ccy"]] for r in rows)
+    except Exception as e:  # noqa: BLE001
+        log(f"FX failed: {e!r}"); fx = {}
+    alerts = []
     for r in rows:
-        n = ratio_num(r[I["ratio"]])
-        if n and r[I["price"]] and r[I["drpx"]]:
-            implied[r[0]] = (r[I["ccy"]], r[I["drpx"]] * n / r[I["price"]])
-    by_ccy = {}
-    for c, v in implied.values():
-        by_ccy.setdefault(c, []).append(v)
-    med = {c: statistics.median(v) for c, v in by_ccy.items() if len(v) >= 3}
-    log(f"implied FX (THB per unit): { {c: round(v, 4) for c, v in med.items()} }")
-    odd = []
-    for r in rows:
-        c, v = implied.get(r[0], (None, None))
-        if c in med and abs(v / med[c] - 1) > 0.25:
-            odd.append(f"{r[0]} ({r[I['yticker']]} x{v / med[c]:.2f})")
-    if odd:
-        log(f"price/ratio mismatch >25% ({len(odd)}): {odd}")
-        flags.append(f"ราคา DR x ratio ไม่สอดคล้องกับราคา underlying (>25%) — ratio หรือ ticker อาจผิด: {', '.join(odd)}")
+        n, px, dpx, f = ratio_num(r[I["ratio"]]), r[I["price"]], r[I["drpx"]], fx.get(r[I["ccy"]])
+        r[I["prem"]] = None
+        if n and px and dpx and f:
+            fair = px * f / n
+            prem = dpx / fair - 1
+            r[I["prem"]] = round(prem, 5)
+            if abs(prem) > 0.25:
+                alerts.append({"sym": r[0], "uname": r[I["uname"]], "uticker": r[I["yticker"]],
+                               "prem": round(prem, 4), "drpx": dpx, "fair": round(fair, 4), "val": r[I["val"]]})
+    alerts.sort(key=lambda a: -abs(a["prem"]))
+    if alerts:
+        log(f"DR trading >25% away from fair value ({len(alerts)}): "
+            + ", ".join(f"{a['sym']} {a['prem']:+.1%}" for a in alerts))
+        flags.append("DR ที่ราคาห่างจากมูลค่าจริงเกิน 25%: " + ", ".join(
+            f"{a['sym']} ({a['uname']}) {a['prem']:+.1%}" for a in alerts))
 
     # ---- rank by 1M value inside each underlying group
     groups = {}
@@ -628,6 +659,8 @@ def main():
         "source": "set.or.th + Yahoo Finance",
         "stats": {"dr": len(rows), "underlying": len(groups), "setHist": len(summ), "yahooBK": len(bk), "yahoo": len(yq)},
         "flags": flags,
+        "alerts": alerts,
+        "fx": fx,
         "rows": rows,
     }
     DATA.write_text(json.dumps(out, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
