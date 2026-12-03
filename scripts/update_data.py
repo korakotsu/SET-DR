@@ -350,6 +350,65 @@ def fetch_yahoo_bk(symbols: list[str]):
     return out
 
 
+# ข้อมูลตลาดของ underlying: (คำในชื่อตลาด, suffix ของ Yahoo, ประเทศ, สกุลเงิน)
+EXCH_INFO = [
+    ("hong kong", ".HK", "Hong Kong", "HKD"),
+    ("tokyo", ".T", "Japan", "JPY"),
+    ("shanghai", ".SS", "China", "CNY"),
+    ("shenzhen", ".SZ", "China", "CNY"),
+    ("hochiminh", ".VN", "Vietnam", "VND"),
+    ("ho chi minh", ".VN", "Vietnam", "VND"),
+    ("singapore", ".SI", "Singapore", "SGD"),
+    ("taiwan", ".TW", "Taiwan", "TWD"),
+    ("paris", ".PA", "France", "EUR"),
+    ("amsterdam", ".AS", "Netherlands", "EUR"),
+    ("milan", ".MI", "Italy", "EUR"),
+    ("deutsche", ".DE", "Germany", "EUR"),
+    ("xetra", ".DE", "Germany", "EUR"),
+    ("copenhagen", ".CO", "Denmark", "DKK"),
+    ("korea", ".KS", "South Korea", "KRW"),
+    ("london", ".L", "United Kingdom", "GBP"),
+    ("nasdaq", "", "United States", "USD"),
+    ("new york", "", "United States", "USD"),
+    ("nyse", "", "United States", "USD"),
+    ("cboe", "", "United States", "USD"),
+]
+
+
+def derive_underlying(uname, uticker, exch):
+    """สร้าง Yahoo ticker / ประเทศ / สกุลเงิน / ประเภท จากชื่อ underlying และชื่อตลาดที่ SET ให้มา
+    ticker ใช้รหัสในวงเล็บท้ายชื่อ เช่น 'VISHAY INTERTECHNOLOGY, INC. (VSH)' -> VSH"""
+    ex = str(exch or "").lower()
+    info = next((e for e in EXCH_INFO if e[0] in ex), None)
+    m = re.search(r"\(([A-Z0-9.\-]+)\)\s*$", str(uname or ""))
+    code = m.group(1) if m else None
+    yahoo = None
+    if info and code:
+        suffix = info[1]
+        if suffix == ".HK" and code.isdigit():
+            code = code.zfill(4)
+        elif suffix == "":
+            code = code.replace(".", "-")
+        yahoo = code + suffix
+    atype = "ETF" if re.search(r"\bETF\b|\bFUND\b", str(uname or ""), re.I) else "Stock"
+    return yahoo, (info[2] if info else None), (info[3] if info else None), atype
+
+
+def cleanup_repo_root():
+    """ลบไฟล์ซ้ำที่อัปโหลดผิดที่ไว้ที่ชั้นนอกสุดของ repo (ทำครั้งเดียว — ถ้าไม่มีไฟล์ก็ไม่ทำอะไร)"""
+    import subprocess
+    stray = ["dr-data.json", "update_data.py", "update-data.yml", "underlying_map.csv",
+             "requirements.txt", "download"]
+    found = [f for f in stray if (ROOT / f).is_file()]
+    if not found:
+        return
+    try:
+        subprocess.run(["git", "rm", "-q", "--"] + found, cwd=ROOT, check=True)
+        log(f"cleanup: removed stray root files {found}")
+    except Exception as e:  # noqa: BLE001
+        log(f"cleanup skipped: {e!r}")
+
+
 def flat(d, out=None):
     """แบน dict ซ้อนชั้นให้เหลือชั้นเดียว (key ชั้นในสุดชนะ)"""
     out = {} if out is None else out
@@ -370,6 +429,7 @@ def load_map():
 
 def main():
     DEBUG.mkdir(exist_ok=True)
+    cleanup_repo_root()
     prev = json.loads(DATA.read_text(encoding="utf-8"))
     prev_rows = {r[0]: r for r in prev["rows"]}
     mp = load_map()
@@ -448,6 +508,11 @@ def main():
                 base[I["uname"]] = "(NEW – ต้องเพิ่มใน underlying_map.csv)"
             if not base[I["uticker"]]:
                 base[I["uticker"]] = re.sub(r"\d+$", "", s)
+            y, ctry, ccy, at = derive_underlying(base[I["uname"]], base[I["uticker"]], base[I["exch"]])
+            base[I["yticker"]] = base[I["yticker"]] or y
+            base[I["country"]] = base[I["country"]] or ctry
+            base[I["ccy"]] = base[I["ccy"]] or ccy
+            base[I["atype"]] = base[I["atype"]] or at
         h = summ.get(s)
         if h:
             base[I["drpx"]] = h["close"]
@@ -460,8 +525,10 @@ def main():
             base[I["val"]] = round(h["val"], 2); base[I["days"]] = h["days"]
         rows.append(base)
     if new_syms:
-        flags.append(f"New DRs without mapping: {', '.join(new_syms)}")
-        log(f"NEW DRs (add to underlying_map.csv): {new_syms}")
+        log(f"DRs not in underlying_map.csv (auto-mapped from SET info): {len(new_syms)}")
+        unk = [r[0] for r in rows if r[0] in new_syms and (not r[I["yticker"]] or str(r[I["uname"]]).startswith("(NEW"))]
+        if unk:
+            flags.append(f"DR ใหม่ที่ยังจับคู่ underlying ไม่ได้: {', '.join(unk)}")
 
     # ---- Yahoo
     try:
@@ -469,12 +536,15 @@ def main():
     except Exception as e:  # noqa: BLE001
         log(f"Yahoo failed: {e!r}"); yq = {}
         flags.append("Yahoo unavailable: kept previous underlying prices")
+    miss_y = sorted({r[I["yticker"]] for r in rows if r[I["yticker"]] and ysym(r[I["yticker"]]) not in yq})
+    if miss_y and yq:
+        flags.append(f"Yahoo ไม่มีข้อมูล: {', '.join(miss_y)}")
     for r in rows:
         q = yq.get(ysym(r[I["yticker"]]))
         if q:
             r[I["price"]] = round(q["price"], 4)
             r[I["dy"]] = round(q["dy"], 6) if q["dy"] is not None else None
-            if q["dy"] and q["dy"] > 0.15:
+            if q["dy"] and q["dy"] > 0.15 and r[I["atype"]] != "ETF":
                 flags.append(f"{r[0]}: dividend yield {q['dy']:.1%} > 15% – check")
 
     # ---- rank by 1M value inside each underlying group
