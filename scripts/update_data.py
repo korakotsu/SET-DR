@@ -500,7 +500,7 @@ def main():
             flags.append(f"{len(bk)} DR ใช้ข้อมูลสำรองจาก Yahoo (.BK): 1M Value เป็นค่าประมาณ ราคาปิด x volume")
 
     # ---- rows
-    rows, new_syms, ratio_changes = [], [], []
+    rows, new_syms, ratio_changes, ratio_samples = [], [], [], []
     for s in symbols:
         base = list(prev_rows.get(s) or [None] * len(COLS))
         base += [None] * (len(COLS) - len(base))
@@ -535,7 +535,10 @@ def main():
             base[I["ccy"]] = base[I["ccy"]] or ccy
             base[I["atype"]] = base[I["atype"]] or at
         fi = flat(info.get(s, {}))
-        set_ratio = gkey(fi, "conversionRatio", "ratio", "drRatio")
+        raw_ratio = gkey(fi, "exerciseRatio", "conversionRatio", "drRatio", "ratio")
+        if raw_ratio is not None and len(ratio_samples) < 5:
+            ratio_samples.append(f"{s}={raw_ratio!r}")
+        set_ratio = raw_ratio if ratio_num(raw_ratio) else None  # ใช้เฉพาะรูปแบบ 'a : b' ที่ตีความได้แน่นอน
         if set_ratio and norm_ratio(set_ratio) != norm_ratio(base[I["ratio"]]):
             if m:
                 ratio_changes.append(f"{s}: {base[I['ratio']]} -> {set_ratio}")
@@ -551,6 +554,7 @@ def main():
             base[I["drpx"]] = h["close"]; base[I["vol"]] = h["vol"]
             base[I["val"]] = round(h["val"], 2); base[I["days"]] = h["days"]
         rows.append(base)
+    log(f"SET exerciseRatio samples: {ratio_samples}")
     if ratio_changes:
         log(f"ratio updated from SET ({len(ratio_changes)}): {ratio_changes}")
     if new_syms:
