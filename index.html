@@ -27,6 +27,12 @@ thead tr.g th{top:0;height:24px;text-align:center;background:#bfc5cc;font-size:1
 thead tr.c th{top:24px;text-align:left;vertical-align:bottom;white-space:normal;line-height:1.2}
 thead tr.c th.u{background:var(--hd2)}
 .th{display:flex;align-items:center;gap:4px}
+.rz{position:absolute;top:0;right:-4px;width:9px;height:100%;cursor:col-resize;z-index:5;touch-action:none}
+.rz::after{content:"";position:absolute;left:4px;top:20%;height:60%;border-left:1px solid #9aa3ad;opacity:0}
+thead tr.c th:hover .rz::after,.rz.on::after{opacity:1}
+.rz.on::after{border-left:2px solid var(--acc);top:0;height:100%}
+body.resizing,body.resizing *{cursor:col-resize!important;user-select:none!important}
+td.cut{overflow:hidden;text-overflow:ellipsis}
 .th .lbl{cursor:pointer;flex:1}
 .th .lbl:hover{color:var(--acc)}
 .arrow{font-size:10px;color:var(--acc);min-width:8px}
@@ -121,6 +127,24 @@ function normalize(rows){return rows.map(r=>{r=r.slice();r[F.exch]=EXCH[r[F.exch
   return r;});}
 let DATA=[], state={sort:null, filters:{}, q:'', grp:true, topOnly:false, hidden:new Set(COLS.filter(c=>c.hide).map(c=>c.k))};
 const VIS=()=>COLS.filter(c=>!state.hidden.has(c.k));
+const WKEY='drset_colwidths_v1';
+state.widths=(()=>{try{return JSON.parse(localStorage.getItem(WKEY)||'{}')||{}}catch(e){return {}}})();
+function saveWidths(){try{localStorage.setItem(WKEY,JSON.stringify(state.widths))}catch(e){}}
+function applyWidths(){
+  let css='';
+  VIS().forEach((c,i)=>{const w=state.widths[c.k]; if(!w) return; const n=i+1;
+    css+=`#t thead tr.c th:nth-child(${n}),#t tbody td:nth-child(${n}){width:${w}px!important;min-width:${w}px!important;max-width:${w}px!important;overflow:hidden;text-overflow:ellipsis}`;});
+  let el=document.getElementById('colw'); if(!el){el=document.createElement('style');el.id='colw';document.head.appendChild(el)}
+  el.textContent=css;
+}
+function startResize(e,k,th){
+  e.preventDefault(); e.stopPropagation();
+  const x0=e.clientX, w0=th.getBoundingClientRect().width, h=e.currentTarget; h.classList.add('on'); document.body.classList.add('resizing');
+  try{h.setPointerCapture(e.pointerId)}catch(_){}
+  const mv=ev=>{state.widths[k]=Math.max(32,Math.round(w0+ev.clientX-x0)); applyWidths();};
+  const up=()=>{h.classList.remove('on');document.body.classList.remove('resizing');h.removeEventListener('pointermove',mv);h.removeEventListener('pointerup',up);h.removeEventListener('pointercancel',up);saveWidths();};
+  h.addEventListener('pointermove',mv); h.addEventListener('pointerup',up); h.addEventListener('pointercancel',up);
+}
 
 const fmtInt=v=>v==null?'':Math.round(v).toLocaleString('en-US');
 const fmtPx=v=>v==null?'':v.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:v<10?4:2});
@@ -148,7 +172,7 @@ async function load(){
 function buildHead(){
   const V=VIS(), nDR=V.filter(c=>c.g==='DR').length, nU=V.length-nDR;
   let h=`<tr class="g"><th colspan="${nDR}">DR</th><th colspan="${nU}" style="background:#cfd5db">Underlying Asset</th></tr><tr class="c">`;
-  COLS.forEach((c,i)=>{if(state.hidden.has(c.k))return;h+=`<th class="${c.g==='U'?'u':''}"${c.w?` style="width:${c.w}px;min-width:${c.w}px;max-width:${c.w+12}px"`:''}><div class="th"><span class="lbl" data-i="${i}">${c.lbl}</span><span class="arrow" id="a${i}"></span><button class="fbtn" data-f="${i}" title="Filter / Sort">▾</button></div></th>`});
+  COLS.forEach((c,i)=>{if(state.hidden.has(c.k))return;h+=`<th class="${c.g==='U'?'u':''}"${c.w?` style="width:${c.w}px;min-width:${c.w}px;max-width:${c.w+12}px"`:''}><div class="th"><span class="lbl" data-i="${i}">${c.lbl}</span><span class="arrow" id="a${i}"></span><button class="fbtn" data-f="${i}" title="Filter / Sort">▾</button></div><span class="rz" data-k="${c.k}" title="ลากเพื่อปรับความกว้าง · ดับเบิลคลิกเพื่อคืนค่าเดิม"></span></th>`});
   document.querySelector('#t thead').innerHTML=h+'</tr>';
   document.querySelectorAll('.lbl').forEach(el=>el.onclick=()=>{
     const k=COLS[+el.dataset.i].k;
@@ -156,6 +180,12 @@ function buildHead(){
     render();
   });
   document.querySelectorAll('.fbtn').forEach(el=>el.onclick=e=>{e.stopPropagation();openPop(+el.dataset.f,el)});
+  document.querySelectorAll('.rz').forEach(el=>{
+    el.addEventListener('pointerdown',e=>startResize(e,el.dataset.k,el.parentElement));
+    el.addEventListener('click',e=>e.stopPropagation());
+    el.addEventListener('dblclick',e=>{e.stopPropagation();delete state.widths[el.dataset.k];saveWidths();applyWidths();});
+  });
+  applyWidths();
 }
 
 function passes(r){
@@ -285,8 +315,9 @@ document.addEventListener('click',e=>{const m=document.getElementById('colmenu')
 function buildCtry(){const cnt={};DATA.forEach(r=>cnt[r[F.country]]=(cnt[r[F.country]]||0)+1);
   document.getElementById('ctry').innerHTML='<option value="">ทุกประเทศ</option>'+Object.keys(cnt).sort((a,b)=>cnt[b]-cnt[a]).map(c=>`<option value="${esc(c)}">${esc(c)} (${cnt[c]})</option>`).join('');}
 function buildColMenu(){const cm=document.getElementById('cm');
-  cm.innerHTML='<div style="font-weight:600;margin-bottom:4px">แสดง / ซ่อนคอลัมน์</div>'+COLS.filter(c=>!c.lock).map(c=>`<label><input type="checkbox" data-k="${c.k}" ${state.hidden.has(c.k)?'':'checked'}> ${c.lbl}</label>`).join('');
-  cm.querySelectorAll('input').forEach(x=>x.onchange=()=>{x.checked?state.hidden.delete(x.dataset.k):state.hidden.add(x.dataset.k);buildHead();render()});}
+  cm.innerHTML='<div style="font-weight:600;margin-bottom:4px">แสดง / ซ่อนคอลัมน์</div>'+COLS.filter(c=>!c.lock).map(c=>`<label><input type="checkbox" data-k="${c.k}" ${state.hidden.has(c.k)?'':'checked'}> ${c.lbl}</label>`).join('')+'<hr style="border:0;border-top:1px solid #eee;margin:6px 0"><button id="rzall" style="font:inherit;padding:3px 8px;border:1px solid #ccc;border-radius:5px;background:#fff;cursor:pointer;width:100%">คืนความกว้างคอลัมน์ทั้งหมด</button>';
+  document.getElementById('rzall').onclick=()=>{state.widths={};saveWidths();applyWidths();};
+  cm.querySelectorAll('input[type=checkbox]').forEach(x=>x.onchange=()=>{x.checked?state.hidden.delete(x.dataset.k):state.hidden.add(x.dataset.k);buildHead();render()});}
 document.getElementById('reset').onclick=()=>{state.sort=null;state.filters={};state.q='';state.topOnly=false;document.getElementById('topOnly').checked=false;document.getElementById('q').value='';render()};
 document.getElementById('csv').onclick=()=>{
   const v=rowsView(), q=s=>'"'+String(s??'').replace(/"/g,'""')+'"';
