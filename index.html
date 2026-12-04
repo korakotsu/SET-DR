@@ -129,7 +129,7 @@ const COLS=[
  {k:'country',lbl:'Country',         g:'U',  t:'s', list:1},
  {k:'price',lbl:'Price',             g:'U',  t:'n', fmt:v=>fmtPx(v)},
  {k:'ccy',  lbl:'Ccy',               g:'U',  t:'s', list:1},
- {k:'pe',   lbl:'P/E',               g:'U',  t:'n', tip:'Fwd = ราคา ÷ EPS ประมาณการปีหน้า (consensus นักวิเคราะห์ จาก Yahoo)\nTTM = ราคา ÷ EPS ย้อนหลัง 12 เดือน (ใช้เมื่อไม่มี Fwd)\nขาดทุน = EPS ติดลบ', fmt:(v,r)=>peFmt(v,r)},
+ {k:'pe',   lbl:'P/E',               g:'U',  t:'n', tip:'Fwd = ราคา ÷ EPS ประมาณการปีหน้า (consensus นักวิเคราะห์ จาก Yahoo — ส่วนใหญ่เป็นแบบ adjusted/non-GAAP)\nTTM = ราคา ÷ EPS ย้อนหลัง 12 เดือน (ตามงบ GAAP; ใช้เมื่อไม่มี Fwd)\nขาดทุน = EPS ย้อนหลังติดลบ\n⚠ = หุ้นแม่แตกพาร์ใน 12 เดือน ข้อมูล EPS อาจยังไม่ปรับ', fmt:(v,r)=>peFmt(v,r)},
  {k:'pebasis',lbl:'P/E Basis',        g:'U',  t:'s', list:1, hide:1},
  {k:'roic', lbl:'ROIC',               g:'U',  t:'n', pct:1, tip:'ROIC ปีงบล่าสุด = EBIT × (1 − อัตราภาษี) ÷ Invested Capital เฉลี่ยต้นปี-ปลายปี\nไม่มี Forward ROIC จากแหล่งข้อมูลฟรี จึงแสดงเป็นปีงบล่าสุด (FY)\nธนาคาร/ประกัน/ETF ไม่คำนวณ ROIC', fmt:(v,r)=>roicFmt(v,r)},
  {k:'roicfy',lbl:'ROIC FY',           g:'U',  t:'s', list:1, hide:1},
