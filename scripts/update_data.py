@@ -436,18 +436,13 @@ def fetch_fundamentals(tickers, cache):
 
 def pe_for(rec, price, fx):
     """เลือก P/E: Forward ถ้ามีและน่าเชื่อถือ ไม่งั้น TTM
-    - แปลง EPS เป็นสกุลเงินเดียวกับราคาด้วยอัตราแลกเปลี่ยน (เช่น หุ้น HK ที่รายงานงบเป็น CNY)
-    - ไม่ใช้ Fwd ถ้า EPS ปีหน้าต่างจาก EPS ย้อนหลังเกิน 3 เท่า (มักเป็น EPS ที่ยังไม่ปรับตามการแตกพาร์)
+    - หุ้นแตกพาร์ใน 12 เดือน: ไม่ใช้ Fwd ถ้า EPS ปีหน้า > 3 เท่าของ EPS ย้อนหลัง (EPS ปีหน้าน่าจะยังไม่ปรับ)
     - ต่อท้าย * ถ้าหุ้นแตกพาร์/รวมพาร์ภายใน 12 เดือน (ข้อมูล EPS อาจยังไม่ปรับ ควรตรวจ)"""
     if not rec or not price:
         return None, None
-    cur, fcur = rec.get("cur"), rec.get("fcur") or rec.get("cur")
-    if cur == fcur:
-        conv = 1.0
-    elif fx.get(cur) and fx.get(fcur):
-        conv = fx[fcur] / fx[cur]
-    else:
-        return None, None
+    # EPS ของ Yahoo (trailingEps/forwardEps) อยู่ในสกุลเงินเดียวกับราคาซื้อขายแล้ว
+    # (ตรวจกับ Tencent: EPS TTM ≈ HK$28–29 ตรงกับแหล่งอื่น ทั้งที่งบรายงานเป็น CNY) จึงไม่ต้องแปลงสกุลเงิน
+    conv = 1.0
     star = ""
     ls = rec.get("lastSplit")
     if ls:
@@ -458,7 +453,9 @@ def pe_for(rec, price, fx):
             pass
     fwd, ttm = rec.get("fwdEps"), rec.get("ttmEps")
     use_fwd = fwd is not None and fwd > 0
-    if use_fwd and ttm and ttm > 0 and not (1 / 3 <= fwd / ttm <= 3):
+    # หุ้นที่แตกพาร์ภายใน 12 เดือน และ EPS ปีหน้าสูงกว่า EPS ย้อนหลังเกิน 3 เท่า → EPS ปีหน้าน่าจะยังไม่ปรับตามการแตกพาร์
+    # (ไม่ใช้กฎนี้กับหุ้นทั่วไป เพราะ Fwd EPS ของนักวิเคราะห์มักเป็นแบบ adjusted สูงกว่า GAAP EPS ย้อนหลังได้มากโดยปกติ)
+    if use_fwd and star and ttm and ttm > 0 and fwd / ttm > 3:
         use_fwd = False
     if use_fwd:
         return round(price / (fwd * conv), 2), "Fwd" + star
