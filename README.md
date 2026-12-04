@@ -1,28 +1,40 @@
 # DR in SET – รายชื่อ DR ทั้งหมดในตลาดหลักทรัพย์ฯ
 
-หน้าเว็บแสดง DR ทุกตัวบน SET จัดกลุ่มตาม underlying asset อัปเดตอัตโนมัติทุกวันทำการ (18:37 เวลาไทย) ผ่าน GitHub Actions
+หน้าเว็บ: https://korakotsu.github.io/set-dr/
+
+แสดง DR (Depositary Receipt) ทุกตัวที่ซื้อขายใน SET จัดกลุ่มตามหุ้นแม่ (underlying) พร้อมราคา, มูลค่าซื้อขาย,
+Premium/Discount เทียบมูลค่าจริง, P/E และ ROIC ของหุ้นแม่
+ข้อมูลอัปเดตอัตโนมัติทุกวันทำการ **18:37 เวลาไทย** ผ่าน GitHub Actions และหน้าเว็บโหลดข้อมูลใหม่ทุกครั้งที่เปิด/refresh
 
 ## โครงสร้างไฟล์
 | ไฟล์ | หน้าที่ |
 |---|---|
-| `index.html` | หน้าเว็บ (โหลด `data/dr-data.json` ใหม่ทุกครั้งที่เปิด/refresh) |
-| `data/dr-data.json` | ข้อมูลที่หน้าเว็บใช้ (บอทอัปเดตให้เอง) |
-| `data/underlying_map.csv` | ตารางจับคู่ DR → underlying, Yahoo ticker, ประเภท (แก้ด้วยมือได้) |
-| `scripts/update_data.py` | script ดึงข้อมูลจาก set.or.th + Yahoo Finance |
-| `.github/workflows/update-data.yml` | ตั้งเวลาให้ script รันอัตโนมัติ |
+| `index.html` | หน้าเว็บ (sort / filter / ซ่อนคอลัมน์ / ลากปรับความกว้าง) อ่านข้อมูลจาก `data/dr-data.json` |
+| `data/dr-data.json` | ข้อมูลที่หน้าเว็บใช้ — บอทเขียนให้เอง **ห้ามแก้ด้วยมือ** |
+| `data/underlying_map.csv` | ตารางจับคู่ DR → หุ้นแม่, Yahoo ticker, ประเทศ, ประเภท (Stock/ETF), สกุลเงิน |
+| `scripts/update_data.py` | script ดึงและรวมข้อมูล |
+| `.github/workflows/update-data.yml` | ตั้งเวลาให้ script รันอัตโนมัติ (กด Run workflow เองได้ที่แท็บ Actions) |
 
-## ติดตั้ง (ครั้งเดียว)
-1. GitHub → **New repository** → ตั้งชื่อ เช่น `set-dr` → เลือก **Public** → Create
-2. ในหน้า repo กด **uploading an existing file** → ลากไฟล์และโฟลเดอร์ทั้งหมดที่แตก zip แล้ววาง → **Commit changes**
-   - ⚠️ โฟลเดอร์ `.github` เป็นโฟลเดอร์ซ่อน: บน Windows ให้เปิด View → Show → Hidden items ก่อนลาก
-3. **Settings → Pages** → Source: *Deploy from a branch* → Branch: `main` / `(root)` → Save
-   - ประมาณ 1–2 นาที เว็บจะอยู่ที่ `https://<username>.github.io/set-dr/`
-4. **Settings → Actions → General** → Workflow permissions → เลือก **Read and write permissions** → Save
-5. แท็บ **Actions** → เลือก *Update DR data* → **Run workflow** (รันครั้งแรกด้วยมือ)
+## แหล่งข้อมูล
+| ข้อมูล | แหล่ง |
+|---|---|
+| รายชื่อ DR, ราคา DR, 1M Volume / Value, ratio (`exerciseRatio`), ชื่อหุ้นแม่ของ DR ใหม่ | set.or.th (API ที่หน้าเว็บ SET ใช้เอง) |
+| ราคาหุ้นแม่, ปันผล TTM, อัตราแลกเปลี่ยน | Yahoo Finance (`yfinance`) |
+| EPS (Fwd / TTM), งบกำไรขาดทุน, งบดุล สำหรับ P/E และ ROIC | Yahoo Finance — cache ใน `dr-data.json` ดึงใหม่ทุก 7 วัน |
 
-## เมื่อมี DR ใหม่
-ถ้าหน้าเว็บขึ้น ⚠ "New DRs without mapping" ให้เพิ่มแถวใน `data/underlying_map.csv` (แก้บนเว็บ GitHub ได้เลย กดไอคอนดินสอ)
+## สูตรที่ใช้
+- **มูลค่าจริงต่อ 1 DR (บาท)** = ราคาหุ้นแม่ × อัตราแลกเปลี่ยน ÷ ratio
+- **Premium / Discount** = ราคา DR ÷ มูลค่าจริง − 1 → เกิน ±25% จะขึ้นกล่องเตือนบนหน้าเว็บ
+- **P/E**: `Fwd` = ราคา ÷ EPS ประมาณการปีงบหน้า (ส่วนใหญ่เป็น adjusted/non-GAAP); ถ้าไม่มีใช้ `TTM` = ราคา ÷ EPS ย้อนหลัง 12 เดือน (GAAP)
+  - `⚠` = หุ้นแม่แตกพาร์/รวมพาร์ภายใน 12 เดือน EPS จาก Yahoo อาจยังไม่ปรับ — ควรตรวจกับแหล่งอื่น
+- **ROIC (ปีงบล่าสุด)** = EBIT × (1 − อัตราภาษี) ÷ Invested Capital เฉลี่ยต้นปี-ปลายปี (ไม่มี Forward ROIC จากแหล่งฟรี; ธนาคาร/ประกัน/ETF ไม่คำนวณ)
 
-## ถ้ารันแล้วพัง
-แท็บ Actions → เปิดรอบที่เป็น ❌ → ดาวน์โหลด artifact `debug-N` (มี log.txt, ตัวอย่าง JSON จาก SET) แล้วส่งมาให้ตรวจ
-script ออกแบบให้ **ไม่เขียนทับข้อมูลเดิมด้วยค่าว่าง** ถ้าดึงไม่ได้ เว็บจะยังแสดงข้อมูลรอบก่อนหน้า
+## ระบบกันพลาด
+- ดึงข้อมูลส่วนไหนไม่ได้ จะใช้ค่าจากรอบก่อน ไม่เขียนทับด้วยค่าว่าง
+- จำนวน DR ต่างจาก `underlying_map.csv` เกิน −20% / +100% → ไม่เขียนไฟล์ (workflow ขึ้น ❌)
+- DR ใหม่ที่ยังไม่อยู่ใน `underlying_map.csv` จะเติมข้อมูลหุ้นแม่ให้อัตโนมัติจากชื่อที่ SET ให้มา; ที่จับคู่ไม่ได้จะขึ้น ⚠ บนหน้าเว็บ
+
+## ถ้ามีปัญหา
+แท็บ **Actions** → เปิดรอบล่าสุด → ขั้น *Fetch SET + Yahoo data* ดู log หรือดาวน์โหลด artifact `debug-N`
+
+> ข้อมูลเพื่อการศึกษา ไม่ใช่คำแนะนำการลงทุน ตัวเลขจาก Yahoo Finance อาจคลาดเคลื่อน ควรตรวจกับรายงานบริษัทก่อนตัดสินใจ
