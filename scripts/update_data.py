@@ -44,7 +44,8 @@ HIST_ENDPOINTS = [
 
 # index ของคอลัมน์ใน rows (ต้องตรงกับ index.html)
 COLS = ["sym", "issuer", "ratio", "uname", "uticker", "yticker", "exch", "country",
-        "price", "ccy", "dy", "vol", "val", "days", "rank", "sel", "atype", "drpx", "prem"]
+        "price", "ccy", "dy", "vol", "val", "days", "rank", "sel", "atype", "drpx", "prem",
+        "pe", "pebasis", "roic", "roicfy"]
 I = {k: i for i, k in enumerate(COLS)}
 
 log_lines: list[str] = []
@@ -328,6 +329,122 @@ def fetch_yahoo(tickers: list[str]):
     return out
 
 
+FUND_MAX_PER_RUN = 200      # จำนวน ticker สูงสุดที่ดึงงบใหม่ต่อรอบ (กัน Yahoo จำกัดการเรียก)
+FUND_REFRESH_DAYS = 7       # งบการเงิน/ประมาณการ ดึงใหม่ทุก 7 วัน
+
+
+def _row(df, *names):
+    """หาแถวใน DataFrame งบการเงินของ yfinance ตามชื่อ (ไม่สนตัวพิมพ์/ช่องว่าง)"""
+    if df is None or getattr(df, "empty", True):
+        return None
+    idx = {re.sub(r"\s+", "", str(i)).lower(): i for i in df.index}
+    for n in names:
+        k = idx.get(re.sub(r"\s+", "", n).lower())
+        if k is not None:
+            return df.loc[k]
+    return None
+
+
+def _first(series, pos=0):
+    try:
+        v = series.dropna().iloc[pos]
+        return float(v)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def calc_roic(inc, bs):
+    """ROIC ปีงบล่าสุด = EBIT x (1 - อัตราภาษี) / Invested Capital เฉลี่ย (ต้นปี+ปลายปี)
+    คืน (roic, ปีงบ) หรือ (None, None) ถ้าข้อมูลไม่พอ เช่น ธนาคาร/ประกัน ที่ไม่มี EBIT"""
+    ebit_s = _row(inc, "EBIT", "Operating Income")
+    ic_s = _row(bs, "Invested Capital")
+    if ebit_s is None or ic_s is None:
+        return None, None
+    ebit_s = ebit_s.dropna()
+    if ebit_s.empty:
+        return None, None
+    col = ebit_s.index[0]
+    ebit = float(ebit_s.iloc[0])
+    tax = None
+    tr = _row(inc, "Tax Rate For Calcs")
+    if tr is not None and col in tr.index and tr[col] == tr[col]:
+        tax = float(tr[col])
+    if tax is None:
+        tp, pt = _row(inc, "Tax Provision"), _row(inc, "Pretax Income")
+        try:
+            tax = float(tp[col]) / float(pt[col])
+        except Exception:  # noqa: BLE001
+            tax = 0.21
+    tax = min(max(tax, 0.0), 0.40)
+    ic_now = float(ic_s[col]) if col in ic_s.index and ic_s[col] == ic_s[col] else _first(ic_s, 0)
+    later = [c for c in ic_s.dropna().index if c < col]
+    ic_prev = float(ic_s[later[0]]) if later else None
+    ic = (ic_now + ic_prev) / 2 if ic_now and ic_prev else ic_now
+    if not ic or ic <= 0:
+        return None, None
+    return round(ebit * (1 - tax) / ic, 5), f"FY{str(col)[:4]}"
+
+
+def fetch_fundamentals(tickers, cache):
+    """ดึง P/E (forward ถ้ามี) และ ROIC จาก Yahoo ทีละ ticker — เก็บ cache และดึงใหม่เมื่อเก่ากว่า 7 วัน"""
+    import yfinance as yf
+
+    today = dt.date.today()
+    def stale(t):
+        c = cache.get(t)
+        if not c or not c.get("fetched"):
+            return True
+        return (today - dt.date.fromisoformat(c["fetched"])).days >= FUND_REFRESH_DAYS
+    todo = sorted((t for t in set(tickers) if t and stale(t)),
+                  key=lambda t: cache.get(t, {}).get("fetched") or "")[:FUND_MAX_PER_RUN]
+    ok = fail = 0
+    for t in todo:
+        try:
+            tk = yf.Ticker(t)
+            info = tk.info or {}
+            rec = {"fetched": today.isoformat(),
+                   "fwdEps": num(info.get("forwardEps")), "ttmEps": num(info.get("trailingEps")),
+                   "fwdPE": num(info.get("forwardPE")), "ttmPE": num(info.get("trailingPE")),
+                   "cur": info.get("currency"), "fcur": info.get("financialCurrency"),
+                   "qtype": info.get("quoteType")}
+            if rec["qtype"] != "ETF":
+                try:
+                    rec["roic"], rec["roicfy"] = calc_roic(tk.income_stmt, tk.balance_sheet)
+                except Exception:  # noqa: BLE001
+                    rec["roic"], rec["roicfy"] = None, None
+            cache[t] = rec
+            ok += 1
+        except Exception as e:  # noqa: BLE001
+            fail += 1
+            if fail <= 3:
+                log(f"fundamentals {t} error: {e!r}"[:200])
+            if fail >= 15 and ok == 0:
+                log("fundamentals: too many errors (rate limited?) — stop for this run")
+                break
+        time.sleep(0.6)
+    log(f"fundamentals: refreshed {ok}/{len(todo)} (cache {len(cache)}; still stale "
+        f"{sum(1 for t in set(tickers) if t and stale(t))})")
+    return cache
+
+
+def pe_for(rec, price):
+    """เลือก P/E: Forward ถ้ามี ไม่งั้น TTM — คำนวณจากราคาปัจจุบันเมื่อสกุลเงินกำไร = สกุลเงินราคา"""
+    if not rec:
+        return None, None
+    same = rec.get("fcur") in (None, rec.get("cur"))
+    for eps_k, pe_k, basis in (("fwdEps", "fwdPE", "Fwd"), ("ttmEps", "ttmPE", "TTM")):
+        eps, pe = rec.get(eps_k), rec.get(pe_k)
+        if eps is not None and eps <= 0:
+            if basis == "TTM":
+                return None, "ขาดทุน"
+            continue
+        if price and eps and same:
+            return round(price / eps, 2), basis
+        if pe and pe > 0:
+            return round(pe, 2), basis
+    return None, None
+
+
 def fetch_fx(ccys):
     """อัตราแลกเปลี่ยน (บาทต่อ 1 หน่วยสกุลเงิน) จาก Yahoo เช่น USDTHB=X"""
     import pandas as pd
@@ -606,6 +723,22 @@ def main():
             if q["dy"] and q["dy"] > 0.15 and r[I["atype"]] != "ETF":
                 flags.append(f"{r[0]}: dividend yield {q['dy']:.1%} > 15% – check")
 
+    # ---- P/E และ ROIC (cache อยู่ใน dr-data.json ใต้ key "fund")
+    fund = dict(prev.get("fund") or {})
+    try:
+        fund = fetch_fundamentals([ysym(r[I["yticker"]]) for r in rows], fund)
+    except Exception as e:  # noqa: BLE001
+        log(f"fundamentals failed: {e!r}")
+    for r in rows:
+        rec = fund.get(ysym(r[I["yticker"]]))
+        r[I["pe"]], r[I["pebasis"]] = pe_for(rec, r[I["price"]])
+        r[I["roic"]] = rec.get("roic") if rec else None
+        r[I["roicfy"]] = rec.get("roicfy") if rec else None
+    n_fwd = sum(1 for r in rows if r[I["pebasis"]] == "Fwd")
+    n_ttm = sum(1 for r in rows if r[I["pebasis"]] == "TTM")
+    log(f"P/E basis: Fwd {n_fwd}, TTM {n_ttm}, none {len(rows) - n_fwd - n_ttm}; "
+        f"ROIC available {sum(1 for r in rows if r[I['roic']] is not None)}/{len(rows)}")
+
     # ---- Premium / Discount ของ DR เทียบกับมูลค่าจริง
     #   มูลค่าจริงต่อ 1 DR (บาท) = ราคาหุ้นแม่ x อัตราแลกเปลี่ยน / ratio
     #   Premium (%) = ราคา DR / มูลค่าจริง - 1   (+ = DR แพงกว่ามูลค่าจริง, - = ถูกกว่า)
@@ -660,6 +793,7 @@ def main():
         "stats": {"dr": len(rows), "underlying": len(groups), "setHist": len(summ), "yahooBK": len(bk), "yahoo": len(yq)},
         "flags": flags,
         "alerts": alerts,
+        "fund": fund,
         "fx": fx,
         "rows": rows,
     }
