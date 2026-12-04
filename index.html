@@ -40,7 +40,7 @@ td.cut{overflow:hidden;text-overflow:ellipsis}
 .alerts .al:hover{background:#fee2e2}
 .alerts .formula{color:#6b7280;margin-top:4px}
 .tag{display:inline-block;font-size:9.5px;line-height:1;padding:2px 4px;border-radius:4px;vertical-align:1px;font-weight:600}
-.tfwd{background:#dbeafe;color:#1e40af}.tttm{background:#f3f4f6;color:#4b5563}.tfy{background:#f3f4f6;color:#6b7280}
+.tfwd{background:#dbeafe;color:#1e40af}.twarn{background:#fef3c7;color:#92400e;cursor:help}.tttm{background:#f3f4f6;color:#4b5563}.tfy{background:#f3f4f6;color:#6b7280}
 .legend{margin:0 18px 6px;font-size:11.5px;color:#6b7280}
 .th .lbl{cursor:pointer;flex:1}
 .th .lbl:hover{color:var(--acc)}
@@ -165,8 +165,9 @@ function startResize(e,k,th){
 const premFmt=v=>{if(v==null)return '';const p=v*100,t=(p>0?'+':'')+p.toFixed(1)+'%';
   if(p>25)return `<span class="pbad">❌ ${t}</span>`; if(p<-25)return `<span class="pgood">✅ ${t}</span>`;
   if(Math.abs(p)<=5)return `<span class="pok">${t}</span>`; return `<span class="pmid">${t}</span>`;};
-const peFmt=(v,r)=>{const b=r?r[F.pebasis]:null; if(v==null) return b==='ขาดทุน'?'<span class="pmid">ขาดทุน</span>':'';
-  return `${v.toFixed(1)} <span class="tag ${b==='Fwd'?'tfwd':'tttm'}">${b||''}</span>`;};
+const peFmt=(v,r)=>{const b=r?String(r[F.pebasis]??''):''; if(v==null) return b==='ขาดทุน'?'<span class="pmid">ขาดทุน</span>':'';
+  const star=b.endsWith('*'), base=b.replace('*','');
+  return `${v.toFixed(1)} <span class="tag ${base==='Fwd'?'tfwd':'tttm'}">${base}</span>`+(star?' <span class="tag twarn" title="หุ้นแม่แตกพาร์/รวมพาร์ภายใน 12 เดือน — EPS จาก Yahoo อาจยังไม่ปรับ ควรตรวจกับแหล่งอื่น">⚠</span>':'');};
 const roicFmt=(v,r)=>{if(v==null)return '';const p=v*100,fy=r?r[F.roicfy]:'';const cls=p>=15?'pgood':(p<0?'pbad':'');
   return `<span class="${cls}">${p.toFixed(1)}%</span> <span class="tag tfy">${fy||''}</span>`;};
 const fmtInt=v=>v==null?'':Math.round(v).toLocaleString('en-US');
@@ -203,9 +204,9 @@ function renderAlerts(al){
   el.querySelectorAll('.al').forEach(x=>x.onclick=()=>{const q=document.getElementById('q');q.value=x.dataset.s;state.q=x.dataset.s;render();});
 }
 function renderLegend(){
-  const n=k=>DATA.filter(r=>r[F.pebasis]===k).length, roic=DATA.filter(r=>r[F.roic]!=null).length;
+  const n=k=>DATA.filter(r=>String(r[F.pebasis]??'').replace('*','')===k).length, ns=DATA.filter(r=>String(r[F.pebasis]??'').endsWith('*')).length, roic=DATA.filter(r=>r[F.roic]!=null).length;
   if(!DATA.some(r=>r.length>F.pe)) return;
-  document.getElementById('legend').innerHTML=`P/E: <span class="tag tfwd">Fwd</span> ประมาณการกำไรปีหน้า ${n('Fwd')} DR · <span class="tag tttm">TTM</span> กำไรย้อนหลัง 12 เดือน ${n('TTM')} DR · ขาดทุน ${n('ขาดทุน')} DR &nbsp;|&nbsp; ROIC: ปีงบล่าสุด <span class="tag tfy">FY</span> มีข้อมูล ${roic} DR (ไม่มี Forward ROIC จากแหล่งข้อมูลฟรี; ธนาคาร/ประกัน/ETF ไม่คำนวณ) · ที่มา Yahoo Finance อัปเดตงบทุก 7 วัน`;
+  document.getElementById('legend').innerHTML=`P/E: <span class="tag tfwd">Fwd</span> ประมาณการกำไรปีหน้า ${n('Fwd')} DR · <span class="tag tttm">TTM</span> กำไรย้อนหลัง 12 เดือน ${n('TTM')} DR · ขาดทุน ${n('ขาดทุน')} DR · <span class="tag twarn">⚠</span> แตกพาร์ใน 12 เดือน ควรตรวจ EPS ${ns} DR &nbsp;|&nbsp; ROIC: ปีงบล่าสุด <span class="tag tfy">FY</span> มีข้อมูล ${roic} DR (ไม่มี Forward ROIC จากแหล่งข้อมูลฟรี; ธนาคาร/ประกัน/ETF ไม่คำนวณ) · ที่มา Yahoo Finance อัปเดตงบทุก 7 วัน`;
 }
 function buildHead(){
   const V=VIS(), nDR=V.filter(c=>c.g==='DR').length, nU=V.length-nDR;
