@@ -329,8 +329,9 @@ def fetch_yahoo(tickers: list[str]):
     return out
 
 
-FUND_MAX_PER_RUN = 200      # จำนวน ticker สูงสุดที่ดึงงบใหม่ต่อรอบ (กัน Yahoo จำกัดการเรียก)
+FUND_MAX_PER_RUN = 400      # จำนวน ticker สูงสุดที่ดึงงบใหม่ต่อรอบ (กัน Yahoo จำกัดการเรียก)
 FUND_REFRESH_DAYS = 7       # งบการเงิน/ประมาณการ ดึงใหม่ทุก 7 วัน
+FUND_SCHEMA = 2             # เปลี่ยนเลขนี้เมื่อเพิ่มช่องข้อมูล เพื่อบังคับดึงใหม่
 
 
 def _row(df, *names):
@@ -392,7 +393,7 @@ def fetch_fundamentals(tickers, cache):
     today = dt.date.today()
     def stale(t):
         c = cache.get(t)
-        if not c or not c.get("fetched"):
+        if not c or not c.get("fetched") or c.get("v") != FUND_SCHEMA:
             return True
         return (today - dt.date.fromisoformat(c["fetched"])).days >= FUND_REFRESH_DAYS
     todo = sorted((t for t in set(tickers) if t and stale(t)),
@@ -406,7 +407,13 @@ def fetch_fundamentals(tickers, cache):
                    "fwdEps": num(info.get("forwardEps")), "ttmEps": num(info.get("trailingEps")),
                    "fwdPE": num(info.get("forwardPE")), "ttmPE": num(info.get("trailingPE")),
                    "cur": info.get("currency"), "fcur": info.get("financialCurrency"),
-                   "qtype": info.get("quoteType")}
+                   "qtype": info.get("quoteType"), "v": FUND_SCHEMA, "lastSplit": None}
+            try:
+                sp = tk.splits
+                if sp is not None and len(sp):
+                    rec["lastSplit"] = str(sp.index[-1])[:10]
+            except Exception:  # noqa: BLE001
+                pass
             if rec["qtype"] != "ETF":
                 try:
                     rec["roic"], rec["roicfy"] = calc_roic(tk.income_stmt, tk.balance_sheet)
@@ -427,21 +434,40 @@ def fetch_fundamentals(tickers, cache):
     return cache
 
 
-def pe_for(rec, price):
-    """เลือก P/E: Forward ถ้ามี ไม่งั้น TTM — คำนวณจากราคาปัจจุบันเมื่อสกุลเงินกำไร = สกุลเงินราคา"""
-    if not rec:
+def pe_for(rec, price, fx):
+    """เลือก P/E: Forward ถ้ามีและน่าเชื่อถือ ไม่งั้น TTM
+    - แปลง EPS เป็นสกุลเงินเดียวกับราคาด้วยอัตราแลกเปลี่ยน (เช่น หุ้น HK ที่รายงานงบเป็น CNY)
+    - ไม่ใช้ Fwd ถ้า EPS ปีหน้าต่างจาก EPS ย้อนหลังเกิน 3 เท่า (มักเป็น EPS ที่ยังไม่ปรับตามการแตกพาร์)
+    - ต่อท้าย * ถ้าหุ้นแตกพาร์/รวมพาร์ภายใน 12 เดือน (ข้อมูล EPS อาจยังไม่ปรับ ควรตรวจ)"""
+    if not rec or not price:
         return None, None
-    same = rec.get("fcur") in (None, rec.get("cur"))
-    for eps_k, pe_k, basis in (("fwdEps", "fwdPE", "Fwd"), ("ttmEps", "ttmPE", "TTM")):
-        eps, pe = rec.get(eps_k), rec.get(pe_k)
-        if eps is not None and eps <= 0:
-            if basis == "TTM":
-                return None, "ขาดทุน"
-            continue
-        if price and eps and same:
-            return round(price / eps, 2), basis
-        if pe and pe > 0:
-            return round(pe, 2), basis
+    cur, fcur = rec.get("cur"), rec.get("fcur") or rec.get("cur")
+    if cur == fcur:
+        conv = 1.0
+    elif fx.get(cur) and fx.get(fcur):
+        conv = fx[fcur] / fx[cur]
+    else:
+        return None, None
+    star = ""
+    ls = rec.get("lastSplit")
+    if ls:
+        try:
+            if (dt.date.today() - dt.date.fromisoformat(ls)).days <= 365:
+                star = "*"
+        except ValueError:
+            pass
+    fwd, ttm = rec.get("fwdEps"), rec.get("ttmEps")
+    use_fwd = fwd is not None and fwd > 0
+    if use_fwd and ttm and ttm > 0 and not (1 / 3 <= fwd / ttm <= 3):
+        use_fwd = False
+    if use_fwd:
+        return round(price / (fwd * conv), 2), "Fwd" + star
+    if ttm is not None and ttm > 0:
+        return round(price / (ttm * conv), 2), "TTM" + star
+    if ttm is not None and ttm <= 0:
+        return None, "ขาดทุน"
+    if rec.get("qtype") == "ETF" and rec.get("ttmPE"):
+        return round(rec["ttmPE"], 2), "TTM"
     return None, None
 
 
@@ -729,23 +755,26 @@ def main():
         fund = fetch_fundamentals([ysym(r[I["yticker"]]) for r in rows], fund)
     except Exception as e:  # noqa: BLE001
         log(f"fundamentals failed: {e!r}")
+    try:
+        fx = fetch_fx([r[I["ccy"]] for r in rows] + [f.get("fcur") for f in fund.values()])
+    except Exception as e:  # noqa: BLE001
+        log(f"FX failed: {e!r}"); fx = {}
     for r in rows:
         rec = fund.get(ysym(r[I["yticker"]]))
-        r[I["pe"]], r[I["pebasis"]] = pe_for(rec, r[I["price"]])
+        r[I["pe"]], r[I["pebasis"]] = pe_for(rec, r[I["price"]], fx)
         r[I["roic"]] = rec.get("roic") if rec else None
         r[I["roicfy"]] = rec.get("roicfy") if rec else None
-    n_fwd = sum(1 for r in rows if r[I["pebasis"]] == "Fwd")
-    n_ttm = sum(1 for r in rows if r[I["pebasis"]] == "TTM")
+    n_fwd = sum(1 for r in rows if str(r[I["pebasis"]]).startswith("Fwd"))
+    n_ttm = sum(1 for r in rows if str(r[I["pebasis"]]).startswith("TTM"))
+    split_t = sorted({r[I["yticker"]] for r in rows if str(r[I["pebasis"]]).endswith("*")})
+    if split_t:
+        log(f"P/E marked * (split within 12 months, check EPS): {split_t}")
     log(f"P/E basis: Fwd {n_fwd}, TTM {n_ttm}, none {len(rows) - n_fwd - n_ttm}; "
         f"ROIC available {sum(1 for r in rows if r[I['roic']] is not None)}/{len(rows)}")
 
     # ---- Premium / Discount ของ DR เทียบกับมูลค่าจริง
     #   มูลค่าจริงต่อ 1 DR (บาท) = ราคาหุ้นแม่ x อัตราแลกเปลี่ยน / ratio
     #   Premium (%) = ราคา DR / มูลค่าจริง - 1   (+ = DR แพงกว่ามูลค่าจริง, - = ถูกกว่า)
-    try:
-        fx = fetch_fx(r[I["ccy"]] for r in rows)
-    except Exception as e:  # noqa: BLE001
-        log(f"FX failed: {e!r}"); fx = {}
     alerts = []
     for r in rows:
         n, px, dpx, f = ratio_num(r[I["ratio"]]), r[I["price"]], r[I["drpx"]], fx.get(r[I["ccy"]])
